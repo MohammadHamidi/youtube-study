@@ -4,6 +4,7 @@ use serde_json::{json, Map, Value};
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 /// YOUTUBE_STUDY_HOME wins (tests, development); otherwise the folder holding this binary,
 /// which after `install` is the per-user data folder.
@@ -44,18 +45,54 @@ pub fn key_for(provider: &str) -> Option<String> {
     read_json("accounts.json").get(provider)?.get("key")?.as_str().map(String::from)
 }
 
+/// Runs `f` while holding the accounts lock, so separate helper processes (Chrome starts one per
+/// request) never interleave a read-modify-write of accounts.json or spend one refresh token twice.
+/// A lock older than a minute is from a process that died and is taken over.
+pub fn with_lock<T>(f: impl FnOnce() -> T) -> T {
+    let dir = home();
+    let _ = fs::create_dir_all(&dir);
+    let path = dir.join(".accounts.lock");
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let mut held = false;
+    while Instant::now() < deadline {
+        if fs::OpenOptions::new().write(true).create_new(true).open(&path).is_ok() {
+            held = true;
+            break;
+        }
+        let stale = fs::metadata(&path).and_then(|m| m.modified())
+            .map(|t| t.elapsed().unwrap_or_default() > Duration::from_secs(60)).unwrap_or(false);
+        if stale {
+            let _ = fs::remove_file(&path);
+        } else {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    struct Release(Option<PathBuf>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            if let Some(p) = &self.0 {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+    let _release = Release(held.then_some(path));
+    f()
+}
+
+pub fn update_accounts(change: impl FnOnce(&mut Map<String, Value>)) -> std::io::Result<()> {
+    with_lock(|| {
+        let mut accounts = read_json("accounts.json");
+        change(&mut accounts);
+        write_json("accounts.json", &accounts)
+    })
+}
+
 pub fn save_key(provider: &str, key: &str) -> std::io::Result<()> {
-    let mut accounts = read_json("accounts.json");
-    accounts.insert(provider.into(), json!({ "key": key }));
-    write_json("accounts.json", &accounts)
+    update_accounts(|a| { a.insert(provider.into(), json!({ "key": key })); })
 }
 
 pub fn remove_key(provider: &str) -> std::io::Result<()> {
-    let mut accounts = read_json("accounts.json");
-    if accounts.remove(provider).is_some() {
-        write_json("accounts.json", &accounts)?;
-    }
-    Ok(())
+    update_accounts(|a| { a.remove(provider); })
 }
 
 /// "…a1b2": enough to tell two keys apart, never enough to use one.

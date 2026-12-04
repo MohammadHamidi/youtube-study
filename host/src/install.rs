@@ -34,10 +34,18 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let _ = fs::remove_file(data.join(old)); // the Python helper this binary replaces
     }
 
-    let mut config = Map::new();
+    std::env::set_var("YOUTUBE_STUDY_HOME", &data);
+    let mut config: Map<String, serde_json::Value> = store::read_json("config.json"); // keep earlier settings
     config.insert("claude".into(), json!(claude.as_ref().map(|p| p.display().to_string())));
     config.insert("path".into(), json!(env::var("PATH").unwrap_or_default()));
-    std::env::set_var("YOUTUBE_STUDY_HOME", &data);
+    // Gemini sign-in uses Google's installed-app client, supplied like 9Router's .env does.
+    for (var, key) in [("GOOGLE_OAUTH_CLIENT_ID", "google_client_id"), ("GOOGLE_OAUTH_CLIENT_SECRET", "google_client_secret")] {
+        if let Ok(value) = env::var(var) {
+            if !value.is_empty() {
+                config.insert(key.into(), json!(value));
+            }
+        }
+    }
     store::write_json("config.json", &config).map_err(|e| format!("Could not save the helper settings: {e}"))?;
 
     let manifest = json!({
@@ -57,6 +65,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     match claude {
         Some(path) => println!("Claude Code: {}", path.display()),
         None => println!("Claude Code wasn't found, so only your connected API accounts will work. Install Claude Code and run this again to use it."),
+    }
+    if config.get("google_client_id").is_none() {
+        println!("Gemini sign-in is off: set GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET (the values 9Router uses) and run this again to turn it on.");
     }
     Ok(())
 }

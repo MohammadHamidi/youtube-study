@@ -101,3 +101,103 @@ fn install_writes_manifest_config_and_a_copy_of_the_helper() {
     let bad = Command::new(BIN).args(["install", "not-an-id"]).env("HOME", &root).output().unwrap();
     assert!(!bad.status.success());
 }
+
+fn call_with(home: &Path, env: &[(&str, &str)], request: &Value) -> Value {
+    let mut command = Command::new(BIN);
+    command.arg("chrome-extension://origin/").env("YOUTUBE_STUDY_HOME", home).stdin(Stdio::piped()).stdout(Stdio::piped());
+    for (k, v) in env {
+        command.env(k, v);
+    }
+    let mut child = command.spawn().unwrap();
+    child.stdin.take().unwrap().write_all(&framed(request)).unwrap();
+    let out = child.wait_with_output().unwrap().stdout;
+    serde_json::from_slice(&out[4..]).unwrap()
+}
+
+/// A stand-in for the provider's token endpoint: answers every POST with fixed tokens.
+fn fake_token_server() -> String {
+    use std::io::{BufRead, BufReader, Read};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" { break; }
+                if let Some(v) = line.to_lowercase().strip_prefix("content-length:") { length = v.trim().parse().unwrap_or(0); }
+            }
+            let mut body = vec![0; length];
+            let _ = reader.read_exact(&mut body);
+            let reply = r#"{"access_token":"at-secret-1","refresh_token":"rt-secret-1","expires_in":3600,"account":{"email_address":"me@example.com"}}"#;
+            let mut stream = stream;
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len());
+        }
+    });
+    format!("http://127.0.0.1:{port}/token")
+}
+
+/// Plays the browser: follows the redirect back to the helper's callback.
+fn browser_returns(url: &str, code: &str, state: &str) -> String {
+    use std::io::Read;
+    let auth = url::Url::parse(url).unwrap();
+    let redirect = auth.query_pairs().find(|(k, _)| k == "redirect_uri").unwrap().1.into_owned();
+    let redirect = url::Url::parse(&redirect).unwrap();
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", redirect.port().unwrap())).unwrap();
+    write!(stream, "GET {}?code={code}&state={state} HTTP/1.1\r\nHost: localhost\r\n\r\n", redirect.path()).unwrap();
+    let mut page = String::new();
+    let _ = stream.read_to_string(&mut page);
+    page
+}
+
+fn wait_for(home: &Path, env: &[(&str, &str)], want: &str) -> Value {
+    for _ in 0..50 {
+        let status = call_with(home, env, &json!({"type": "login_status", "provider": "claude_sub"}));
+        if status["state"] == want { return status; }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    panic!("sign-in never reached {want}");
+}
+
+#[test]
+fn subscription_sign_in_round_trip_keeps_tokens_in_the_helper() {
+    let home = temp("signin");
+    let token_url = fake_token_server();
+    let env = [("YOUTUBE_STUDY_TOKEN_URL", token_url.as_str())];
+    let start = call_with(&home, &env, &json!({"type": "login_start", "provider": "claude_sub"}));
+    let url = start["url"].as_str().expect("a sign-in page").to_string();
+    assert!(url.starts_with("https://claude.ai/oauth/authorize?") && url.contains("code_challenge_method=S256"), "{url}");
+    assert_eq!(call_with(&home, &env, &json!({"type": "login_status", "provider": "claude_sub"}))["state"], "pending");
+
+    let state = url::Url::parse(&url).unwrap().query_pairs().find(|(k, _)| k == "state").unwrap().1.into_owned();
+    assert!(browser_returns(&url, "the-code", &state).contains("You're signed in"));
+    let done = wait_for(&home, &env, "done");
+    assert_eq!(done["label"], "me@example.com");
+    let claude = done["providers"].as_array().unwrap().iter().find(|p| p["id"] == "claude_sub").unwrap().clone();
+    assert_eq!((claude["connected"].clone(), claude["kind"].clone(), claude["hint"].clone()), (json!(true), json!("oauth"), json!("me@example.com")));
+    let ping = call_with(&home, &env, &json!({"type": "ping"}));
+    assert!(!ping.to_string().contains("secret"), "tokens must never reach the extension");
+    assert!(std::fs::read_to_string(home.join("accounts.json")).unwrap().contains("rt-secret-1"));
+
+    // A redirect carrying someone else's state is refused and saves nothing new.
+    let again = call_with(&home, &env, &json!({"type": "login_start", "provider": "claude_sub"}));
+    assert!(browser_returns(again["url"].as_str().unwrap(), "x", "forged").contains("out of date"));
+    assert_eq!(wait_for(&home, &env, "error")["code"], "denied");
+
+    // Cancelling makes the waiting helper let go of its port.
+    let third = call_with(&home, &env, &json!({"type": "login_start", "provider": "claude_sub"}));
+    call_with(&home, &env, &json!({"type": "login_cancel", "provider": "claude_sub"}));
+    let port = url::Url::parse(&url::Url::parse(third["url"].as_str().unwrap()).unwrap().query_pairs()
+        .find(|(k, _)| k == "redirect_uri").unwrap().1).unwrap().port().unwrap();
+    let mut closed = false;
+    for _ in 0..30 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_err() { closed = true; break; }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(closed, "the cancelled sign-in should stop listening");
+
+    let out = call_with(&home, &env, &json!({"type": "account_remove", "provider": "claude_sub"}));
+    assert_eq!(out["providers"].as_array().unwrap().iter().find(|p| p["id"] == "claude_sub").unwrap()["connected"], false);
+    assert_eq!(call_with(&home, &env, &json!({"type": "login_start", "provider": "anthropic"}))["error"], "Unknown account.");
+}

@@ -2,6 +2,7 @@
 // request on stdin, one framed JSON reply on stdout. `install` sets it up.
 mod ai;
 mod install;
+mod oauth;
 mod shape;
 mod store;
 
@@ -20,6 +21,10 @@ fn main() {
             eprintln!("{message}");
             std::process::exit(1);
         }
+        return;
+    }
+    if args.first().map(String::as_str) == Some("login-wait") && args.len() == 3 {
+        oauth::wait(&args[1], &args[2]);
         return;
     }
     let reply = match read_request() {
@@ -53,6 +58,14 @@ fn handle(request: &Value) -> Value {
         Some("map") => video_map(request),
         Some("account_set") => account_set(request),
         Some("account_remove") => account_remove(request),
+        Some("login_start") => sub_account(request).and_then(oauth::start),
+        Some("login_status") => sub_account(request).map(|p| {
+            let mut status = oauth::status(p);
+            status["ok"] = json!(true);
+            status["providers"] = ai::providers_status();
+            status
+        }),
+        Some("login_cancel") => sub_account(request).map(|p| { oauth::cancel(p); json!({"ok": true}) }),
         _ => Err(fail("bad_request", "Unsupported bridge request.")),
     };
     result.unwrap_or_else(|f| {
@@ -137,12 +150,20 @@ fn video_map(request: &Value) -> Result<Value, Fail> {
     Ok(json!({"ok": true, "map": shaped}))
 }
 
-fn key_account(request: &Value) -> Result<&str, Fail> {
+fn account_of(request: &Value, kind: ai::Kind) -> Result<&str, Fail> {
     let provider = request["provider"].as_str().unwrap_or("");
-    if provider == ai::CLAUDE_CODE || ai::provider(provider).is_none() {
-        return Err(fail("bad_request", "Unknown account."));
+    match ai::provider(provider) {
+        Some(p) if p.kind == kind => Ok(provider),
+        _ => Err(fail("bad_request", "Unknown account.")),
     }
-    Ok(provider)
+}
+
+fn key_account(request: &Value) -> Result<&str, Fail> {
+    account_of(request, ai::Kind::Key)
+}
+
+fn sub_account(request: &Value) -> Result<&str, Fail> {
+    account_of(request, ai::Kind::OAuth)
 }
 
 fn account_set(request: &Value) -> Result<Value, Fail> {
@@ -156,8 +177,10 @@ fn account_set(request: &Value) -> Result<Value, Fail> {
     Ok(json!({"ok": true, "providers": ai::providers_status()}))
 }
 
+/// Removes a key or signs a subscription out on this computer (the provider's session itself
+/// is left alone; the learner can end it from the provider's own settings).
 fn account_remove(request: &Value) -> Result<Value, Fail> {
-    let provider = key_account(request)?;
+    let provider = key_account(request).or_else(|_| sub_account(request))?;
     store::remove_key(provider).map_err(|e| fail("provider", format!("Could not remove the key: {e}")))?;
     Ok(json!({"ok": true, "providers": ai::providers_status()}))
 }

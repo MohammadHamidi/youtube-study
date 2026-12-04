@@ -1,28 +1,43 @@
 // Where an answer comes from: Claude Code on this computer, or one of the learner's own API
 // accounts. Providers and models follow OmniRouter's catalog (src/omni/data/models.yaml):
 // one key per provider, a model list per provider, one call shape per provider.
-use crate::store;
+use crate::{oauth, store};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[derive(PartialEq)]
+pub enum Kind {
+    Cli,   // Claude Code on this computer
+    OAuth, // a subscription the learner signs into (ported from 9Router)
+    Key,   // an API key
+}
+
 pub struct Provider {
     pub id: &'static str,
     pub name: &'static str,
+    pub kind: Kind,
     pub models: &'static [(&'static str, &'static str)],
 }
 
 pub const CLAUDE_CODE: &str = "claude_code";
 
-// shortcut: models are fixed here; re-copy from OmniRouter's catalog when it gains models.
+// shortcut: models are fixed here; re-copy from 9Router's registry (subscriptions) and
+// OmniRouter's catalog (API keys) when they change.
 pub const PROVIDERS: &[Provider] = &[
-    Provider { id: CLAUDE_CODE, name: "Claude Code", models: &[("default", "Claude Code")] },
-    Provider { id: "anthropic", name: "Claude API", models: &[
+    Provider { id: CLAUDE_CODE, name: "Claude Code", kind: Kind::Cli, models: &[("default", "Claude Code")] },
+    Provider { id: oauth::CLAUDE, name: "Claude Pro/Max", kind: Kind::OAuth, models: &[
         ("claude-sonnet-5-5", "Claude Sonnet 5.5"), ("claude-opus-5-5", "Claude Opus 5.5"), ("claude-haiku-5-5", "Claude Haiku 5.5")] },
-    Provider { id: "openai", name: "OpenAI", models: &[("gpt-6.1-sol", "GPT-6.1 Sol"), ("gpt-6-luna", "GPT-6 Luna")] },
-    Provider { id: "google", name: "Google Gemini", models: &[("gemini-4-argon", "Gemini 4 Argon"), ("gemini-3.8-flash", "Gemini 3.8 Flash")] },
-    Provider { id: "together_ai", name: "Together AI", models: &[("Qwen/Qwen3-235B-A22B-Instruct-2507-tput", "Qwen3 235B")] },
+    Provider { id: oauth::CHATGPT, name: "ChatGPT", kind: Kind::OAuth, models: &[
+        ("gpt-5.6-sol", "GPT 5.6 Sol"), ("gpt-5.6-terra", "GPT 5.6 Terra"), ("gpt-5.6-luna", "GPT 5.6 Luna")] },
+    Provider { id: oauth::GEMINI, name: "Gemini (Google account)", kind: Kind::OAuth, models: &[
+        ("gemini-2.5-pro", "Gemini 2.5 Pro"), ("gemini-2.5-flash", "Gemini 2.5 Flash"), ("gemini-3.1-pro-preview", "Gemini 3.1 Pro Preview")] },
+    Provider { id: "anthropic", name: "Claude API", kind: Kind::Key, models: &[
+        ("claude-sonnet-5-5", "Claude Sonnet 5.5"), ("claude-opus-5-5", "Claude Opus 5.5"), ("claude-haiku-5-5", "Claude Haiku 5.5")] },
+    Provider { id: "openai", name: "OpenAI", kind: Kind::Key, models: &[("gpt-6.1-sol", "GPT-6.1 Sol"), ("gpt-6-luna", "GPT-6 Luna")] },
+    Provider { id: "google", name: "Google Gemini", kind: Kind::Key, models: &[("gemini-4-argon", "Gemini 4 Argon"), ("gemini-3.8-flash", "Gemini 3.8 Flash")] },
+    Provider { id: "together_ai", name: "Together AI", kind: Kind::Key, models: &[("Qwen/Qwen3-235B-A22B-Instruct-2507-tput", "Qwen3 235B")] },
 ];
 
 /// A failure the panel can act on. `code` picks the panel's message; `message` is the detail.
@@ -50,10 +65,17 @@ pub fn providers_status() -> Value {
     let accounts = store::read_json("accounts.json");
     let list: Vec<Value> = PROVIDERS.iter().map(|p| {
         let key = accounts.get(p.id).and_then(|a| a["key"].as_str());
-        let connected = if p.id == CLAUDE_CODE { claude_path().is_some() } else { key.is_some() };
+        let signed_in = accounts.get(p.id).and_then(|a| a["oauth"].as_object());
+        let connected = match p.kind { Kind::Cli => claude_path().is_some(), Kind::OAuth => signed_in.is_some(), Kind::Key => key.is_some() };
+        let hint = match p.kind {
+            Kind::OAuth => signed_in.and_then(|a| a.get("label")).and_then(Value::as_str).map(String::from),
+            _ => key.map(store::hint),
+        };
         json!({
             "id": p.id, "name": p.name, "connected": connected,
-            "hint": key.map(store::hint),
+            "kind": match p.kind { Kind::Cli => "cli", Kind::OAuth => "oauth", Kind::Key => "key" },
+            "ready": oauth::ready(p.id),
+            "hint": hint,
             "models": p.models.iter().map(|(id, name)| json!({"id": id, "name": name})).collect::<Vec<_>>(),
         })
     }).collect();
@@ -66,8 +88,11 @@ pub fn complete(provider_id: &str, model: &str, system: &str, prompt: &str, max_
     if !p.models.iter().any(|(id, _)| *id == model) {
         return Err(fail("model", format!("{} has no model called {model}.", p.name)));
     }
-    if p.id == CLAUDE_CODE {
+    if p.kind == Kind::Cli {
         return run_claude(system, prompt, timeout);
+    }
+    if p.kind == Kind::OAuth {
+        return oauth::complete(p, model, system, prompt, max_tokens, timeout);
     }
     let key = store::key_for(p.id).ok_or_else(|| fail("no_account", format!("{} isn't connected.", p.name)))?;
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(timeout)).build();
@@ -100,7 +125,7 @@ pub fn complete(provider_id: &str, model: &str, system: &str, prompt: &str, max_
 
 /// Checks a key with the provider's free model-list call before it is saved.
 pub fn check_key(provider_id: &str, key: &str) -> Result<(), Fail> {
-    let p = provider(provider_id).filter(|p| p.id != CLAUDE_CODE).ok_or_else(|| fail("bad_request", "Unknown account."))?;
+    let p = provider(provider_id).filter(|p| p.kind == Kind::Key).ok_or_else(|| fail("bad_request", "Unknown account."))?;
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(20)).build();
     let request = match p.id {
         "anthropic" => agent.get("https://api.anthropic.com/v1/models").set("x-api-key", key).set("anthropic-version", "2023-06-01"),
@@ -119,7 +144,7 @@ fn send(p: &Provider, request: ureq::Request, body: Value) -> Result<Value, Fail
     response.into_json().map_err(|_| fail("provider", format!("{} sent a reply that could not be read.", p.name)))
 }
 
-fn http_fail(p: &Provider, error: ureq::Error) -> Fail {
+pub fn http_fail(p: &Provider, error: ureq::Error) -> Fail {
     match error {
         ureq::Error::Status(status, response) => {
             let body = response.into_string().unwrap_or_default();

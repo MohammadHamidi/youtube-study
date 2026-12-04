@@ -7,12 +7,15 @@ const SETUP_CMD = `cargo run --release --manifest-path host/Cargo.toml -- instal
 // What each account is and where to get a key. Provider ids and models come from the helper.
 const ACCOUNT_HELP = {
   claude_code: { blurb: "Uses Claude Code on this computer with your own sign-in, including a Claude Pro or Max plan. No key needed." },
+  claude_sub: { blurb: "Sign in with your Claude Pro or Max plan, the way Claude Code does.", company: "Anthropic", button: "Sign in with Claude" },
+  chatgpt: { blurb: "Sign in with your ChatGPT Plus or Pro plan, the way the Codex app does.", company: "OpenAI", button: "Sign in with ChatGPT" },
+  gemini_sub: { blurb: "Sign in with your Google account, the way the Gemini CLI does.", company: "Google", button: "Sign in with Google" },
   anthropic: { blurb: "A Claude API key. A Claude Pro or Max plan doesn't include API keys; use Claude Code for that.", url: "https://console.anthropic.com/settings/keys", sample: "sk-ant-…" },
   openai: { blurb: "An OpenAI API key. A ChatGPT Plus or Pro plan doesn't include API access.", url: "https://platform.openai.com/api-keys", sample: "sk-…" },
   google: { blurb: "A Gemini API key from Google AI Studio.", url: "https://aistudio.google.com/apikey", sample: "AIza…" },
   together_ai: { blurb: "A Together AI key, for open models such as Qwen.", url: "https://api.together.ai/settings/api-keys", sample: "tgp_…" }
 };
-const ERROR_KINDS = ["timeout", "auth", "quota", "model", "no_account", "network"];
+const ERROR_KINDS = ["timeout", "auth", "reauth", "quota", "model", "no_account", "network", "setup"];
 const errKind = (code) => ERROR_KINDS.includes(code) ? code : "failed";
 const WINDOW_SECONDS = 90;
 const Q_LIMIT = 1600;
@@ -72,7 +75,9 @@ const S = {
   overlay: null,
   providers: [],        // from the helper's ping: { id, name, connected, hint, models }
   choice: { provider: "claude_code", model: "default" },
-  acct: {}              // per-provider form state on the Accounts view; never persisted
+  acct: {},             // per-provider form state on the Accounts view; never persisted
+  login: null,          // the subscription sign-in in progress: { provider, url, started }
+  riskOk: {}            // subscriptions whose risk notice was accepted (saved)
 };
 const threads = new Map();      // videoId -> current thread
 const qHistory = new Map();     // videoId -> answered threads, newest first
@@ -853,7 +858,7 @@ function errorHtml(t, retryAct = "retry") {
       </section>`;
   }
   const [title, help] = errorCopy(t, retryAct === "retry");
-  const fixAccount = ["auth", "no_account"].includes(e.kind);
+  const fixAccount = ["auth", "reauth", "no_account", "setup"].includes(e.kind);
   const primary = fixAccount
     ? '<button type="button" class="btn pri" data-act="accounts">Open Accounts</button>'
     : e.kind === "model" ? "" : `<button type="button" class="btn pri" data-act="${retryAct}">${ICON.retry}Try again</button>`;
@@ -868,7 +873,11 @@ function errorCopy(t, isAsk) {
   const who = providerName(t.via?.provider || "claude_code");
   const model = t.via?.name || who;
   switch (t.error.kind) {
-    case "auth": return [`${who} didn't accept your key.`, "It may have been removed or mistyped. Add it again in Accounts, or pick another model below."];
+    case "auth": return providerOf(t.via?.provider)?.kind === "oauth"
+      ? [`${who} refused your sign-in.`, "Sign in again in Accounts, or pick another model below."]
+      : [`${who} didn't accept your key.`, "It may have been removed or mistyped. Add it again in Accounts, or pick another model below."];
+    case "reauth": return [`Your ${who} sign-in has expired.`, "Sign in again in Accounts, or pick another model below."];
+    case "setup": return [`${who} isn't set up on this computer.`, t.error.detail];
     case "no_account": return [`${who} isn't connected.`, "Connect it in Accounts, or pick another model below."];
     case "quota": return [`${who} says you're over your limit.`, "Your account may be out of credit, or sending too fast. Wait a minute and try again, or pick another model below."];
     case "model": return [`${who} can't use ${model}.`, "Your key may not have access to this model. Pick another model below."];
@@ -1117,10 +1126,11 @@ function reconcileChoice() {
 // A refused key or a vanished account must show up in Accounts and the picker, not only in
 // the error card: open the key form with the reason, and refresh the account list.
 function noteAccountFailure(provider, kind) {
-  if (kind === "auth" && provider !== "claude_code") {
+  if (kind === "reauth") S.acct[provider] = { error: `Your ${providerName(provider)} sign-in expired. Sign in again.` };
+  if (kind === "auth" && providerOf(provider)?.kind === "key") {
     S.acct[provider] = { editing: true, error: `${providerName(provider)} refused this key the last time it was used. Paste a new one.` };
   }
-  if (kind === "auth" || kind === "no_account") void ping().then(renderAll);
+  if (["auth", "reauth", "no_account"].includes(kind)) void ping().then(renderAll);
 }
 
 function chooseModel(choice, quiet = false) {
@@ -1154,6 +1164,7 @@ function accountCard(p) {
     ? (p.connected ? "Found on this computer" : "Not found on this computer")
     : (p.connected ? `Connected · key ${esc(p.hint || "")}` : "Not connected");
   const inUse = S.choice.provider === p.id && p.connected;
+  if (p.kind === "oauth") return subscriptionCard(p, help, st, inUse);
   let body = "";
   if (p.id === "claude_code") {
     body = p.connected ? "" : `<p class="soft">Install Claude Code and sign in, then run the setup command again.</p>${cmdHtml()}`;
@@ -1185,6 +1196,121 @@ function accountCard(p) {
     </section>`;
 }
 
+// A subscription card follows the sign-in through: notice → opening → waiting → signed in.
+function subscriptionCard(p, help, st, inUse) {
+  const name = esc(p.name);
+  const login = S.login?.provider === p.id ? S.login : null;
+  const status = login ? "Waiting for you to sign in" : p.connected ? `Signed in${p.hint ? ` · ${esc(p.hint)}` : ""}` : "Not signed in";
+  const risk = `This isn't an officially supported way to use your ${esc(help.company || p.name)} subscription. ${esc(help.company || "The provider")} may restrict or ban the account. Use at your own risk.`;
+  let body;
+  if (!p.ready) {
+    body = `<p class="soft">Gemini sign-in needs Google's client settings on this computer. Set GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET (the values 9Router uses), then run the setup command again.</p>${cmdHtml()}`;
+  } else if (login) {
+    body = `<div class="hint">${ICON.ring}<span>Finish signing in on the ${esc(help.company || p.name)} page that just opened. I'll wait up to 5 minutes.</span></div>
+      <div class="key-row"><button type="button" class="btn" data-act="sub-reopen">Open the sign-in page again</button>
+        <button type="button" class="btn ghost" data-act="sub-cancel" data-id="${p.id}">Cancel</button></div>`;
+  } else if (p.connected && !st.confirmOut) {
+    body = `<div class="key-row">
+        ${inUse ? "" : `<button type="button" class="btn" data-act="acct-use" data-id="${p.id}">Use ${name}</button>`}
+        <button type="button" class="btn ghost" data-act="sub-start" data-id="${p.id}">Sign in again</button>
+        <button type="button" class="btn ghost" data-act="sub-out" data-id="${p.id}">Sign out</button></div>`;
+  } else if (p.connected) {
+    body = `<div class="key-row"><span class="soft" style="flex:1">Sign out of ${name} on this computer? Your subscription isn't affected.</span>
+        <button type="button" class="btn" data-act="acct-remove-yes" data-id="${p.id}">Sign out</button>
+        <button type="button" class="btn ghost" data-act="acct-cancel" data-id="${p.id}">Stay signed in</button></div>`;
+  } else if (st.confirmRisk) {
+    body = `<p class="reason" role="note">${ICON.warn}<span>${risk}</span></p>
+      <div class="key-row"><button type="button" class="btn pri" data-act="sub-accept" data-id="${p.id}">I understand, sign in</button>
+        <button type="button" class="btn ghost" data-act="acct-cancel" data-id="${p.id}">Cancel</button></div>`;
+  } else {
+    body = `<div class="key-row"><button type="button" class="btn pri" data-act="sub-start" data-id="${p.id}" ${st.busy ? "disabled" : ""}>${st.busy ? `${ICON.ring} Opening…` : esc(help.button || `Sign in to ${p.name}`)}</button></div>
+      ${S.riskOk[p.id] ? `<p class="soft">${risk}</p>` : ""}`;
+  }
+  return `<section class="card acct" aria-label="${name}">
+      <div class="acct-h"><span class="ic ${p.connected ? "ok" : "idle"}">${p.connected ? ICON.check : ICON.lock}</span>
+        <div class="st-b"><b>${name}</b><small>${status}</small></div>${inUse ? '<span class="badge accent">In use</span>' : ""}</div>
+      <p class="soft">${esc(help.blurb || "")}</p>
+      ${body}
+      ${st.error ? `<p class="reason" role="alert">${ICON.warn}<span>${esc(st.error)}</span></p>` : ""}
+    </section>`;
+}
+
+const LOGIN_ERRORS = {
+  busy: (n) => `Another app is using the sign-in port right now. Close Codex or 9Router if they're signing in, then try again.`,
+  denied: (n) => `${n} didn't finish the sign-in. Try again.`,
+  expired: () => "The sign-in page wasn't finished within 5 minutes. Try again.",
+  setup: (n, m) => m,
+  network: (n) => `Couldn't reach ${n} to finish signing in. Check your internet connection and try again.`
+};
+
+async function startSignIn(id) {
+  if (!S.riskOk[id]) {
+    S.acct[id] = { confirmRisk: true };
+    renderAll();
+    return;
+  }
+  const name = providerName(id);
+  S.acct[id] = { busy: true };
+  renderAll();
+  let reply;
+  try {
+    reply = await chrome.runtime.sendNativeMessage(HOST, { type: "login_start", provider: id });
+  } catch {
+    S.helper = "missing";
+    reply = { ok: false, code: "helper", error: "The helper isn't set up yet. Run the setup command, then try again." };
+  }
+  if (!reply?.ok) {
+    S.acct[id] = { error: (LOGIN_ERRORS[reply?.code] || ((n, m) => m || `Couldn't start the ${n} sign-in. Try again.`))(name, reply?.error) };
+    renderAll();
+    return;
+  }
+  S.acct[id] = {};
+  S.login = { provider: id, url: reply.url, started: Date.now(), token: Symbol("login") };
+  chrome.tabs.create({ url: reply.url });
+  announce(`Opening the ${name} sign-in page`);
+  renderAll();
+  pollSignIn(S.login);
+}
+
+// Asks the helper how the sign-in is going until it finishes, fails or is replaced.
+async function pollSignIn(login) {
+  const name = providerName(login.provider);
+  while (S.login === login) {
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    if (S.login !== login) return;
+    let reply;
+    try {
+      reply = await chrome.runtime.sendNativeMessage(HOST, { type: "login_status", provider: login.provider });
+    } catch {
+      reply = null;
+    }
+    if (S.login !== login) return;
+    if (!reply?.ok || reply.state === "pending") {
+      if (Date.now() - login.started < 6 * 60 * 1000) continue;
+      reply = { state: "error", code: "expired" };
+    }
+    S.login = null;
+    if (reply.state === "done") {
+      S.providers = reply.providers;
+      if (S.onboarding) S.onboarding = false;
+      chooseModel({ provider: login.provider, model: providerOf(login.provider).models[0].id }, true);
+      toast(`Signed in to ${name}. Answers now come from ${modelName()}.`);
+      announce(`Signed in to ${name}`);
+      return;
+    }
+    if (reply.state !== "cancelled") {
+      S.acct[login.provider] = { error: (LOGIN_ERRORS[reply.code] || ((n, m) => m || `The ${n} sign-in didn't finish. Try again.`))(name, reply.message) };
+    }
+    renderAll();
+  }
+}
+
+async function cancelSignIn(id) {
+  S.login = null;
+  renderAll();
+  await chrome.runtime.sendNativeMessage(HOST, { type: "login_cancel", provider: id }).catch(() => {});
+}
+
 let lastAcctHtml = "";
 function renderAccounts() {
   const view = $("view-accounts");
@@ -1194,13 +1320,17 @@ function renderAccounts() {
       <button type="button" class="ib" data-act="back" aria-label="Back">${ICON.back}</button>
       <div style="flex:1;min-width:0"><div style="font-size:15px;font-weight:600">Accounts</div><div class="soft">Pick which one answers in the box under your question.</div></div>
     </div>
-    <div class="hint">${ICON.lock}<span>Keys are saved only on this computer, in the helper's folder, never in Chrome. Your questions go straight from this computer to the account you pick.</span></div>`;
+    <div class="hint">${ICON.lock}<span>Keys and sign-ins are saved only on this computer, in the helper's folder, never in Chrome. Your questions go straight from this computer to the account you pick.</span></div>`;
   if (S.helper === "missing") {
     html += errorHtml({ error: { kind: "helper", detail: "The helper didn't answer." }, showDetails: false }, "check-accounts");
   } else if (!S.providers.length) {
     html += `<section class="card wait"><div class="wait-h">${ICON.ring}<span>Looking for your accounts…</span></div></section>`;
   } else {
-    html += S.providers.map(accountCard).join("");
+    const group = (kind, title) => {
+      const cards = S.providers.filter((p) => p.kind === kind).map(accountCard).join("");
+      return cards ? `<div class="sep">${title}</div>${cards}` : "";
+    };
+    html += group("cli", "On this computer") + group("oauth", "Sign in with a subscription") + group("key", "API keys");
   }
   if (html === lastAcctHtml) return;
   lastAcctHtml = html;
@@ -1274,14 +1404,14 @@ async function removeKey(id) {
     reply = null;
   }
   if (!reply?.ok) {
-    (S.acct[id] ||= {}).error = `Couldn't remove the ${name} key. Try again.`;
+    (S.acct[id] ||= {}).error = providerOf(id)?.kind === "oauth" ? `Couldn't sign out of ${name}. Try again.` : `Couldn't remove the ${name} key. Try again.`;
     renderAll();
     return;
   }
   S.providers = reply.providers;
   S.acct[id] = {};
   reconcileChoice();
-  announce(`${name} key removed`);
+  announce(providerOf(id)?.kind === "oauth" ? `Signed out of ${name}` : `${name} key removed`);
   renderAll();
 }
 
@@ -1456,6 +1586,14 @@ async function onAction(btn, event) {
     case "accounts": return openAccounts();
     case "check-accounts-helper": return openAccounts();
     case "acct-save": return saveKey(btn.dataset.id);
+    case "sub-start": return startSignIn(btn.dataset.id);
+    case "sub-accept":
+      S.riskOk[btn.dataset.id] = true;
+      storeSet("riskOk", S.riskOk);
+      return startSignIn(btn.dataset.id);
+    case "sub-reopen": if (S.login) chrome.tabs.create({ url: S.login.url }); return;
+    case "sub-cancel": return cancelSignIn(btn.dataset.id);
+    case "sub-out": S.acct[btn.dataset.id] = { confirmOut: true }; return renderAll();
     case "acct-edit": S.acct[btn.dataset.id] = { editing: true }; renderAll(); $(`key-${btn.dataset.id}`)?.focus(); return;
     case "acct-cancel": S.acct[btn.dataset.id] = {}; return renderAll();
     case "acct-remove": S.acct[btn.dataset.id] = { confirm: true }; return renderAll();
@@ -1619,6 +1757,7 @@ chrome.runtime.onMessage.addListener((message) => {
 (async () => {
   const saved = await chrome.storage.session.get("mapTabs").catch(() => ({}));
   for (const [mapTab, ytTab] of saved.mapTabs || []) mapTabs.set(mapTab, ytTab);
+  S.riskOk = (await storeGet("riskOk")) || {};
   const savedModel = await storeGet("model");
   if (savedModel?.provider && savedModel?.model) S.choice = savedModel;
   const format = await storeGet("format");
