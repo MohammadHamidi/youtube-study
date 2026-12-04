@@ -1,0 +1,16 @@
+[package]
+name = "youtube-study-host"
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.82"
+description = "Chrome native messaging helper for YouTube Study: runs Claude Code or calls your own AI accounts."
+publish = false
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2.12", features = ["json"] }
+
+[profile.release]
+strip = true
+lto = true

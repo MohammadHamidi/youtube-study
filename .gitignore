@@ -140,3 +140,4 @@ __pycache__/
 .DS_Store
 floorplan/
 CLAUDE.local.md
+host/target/

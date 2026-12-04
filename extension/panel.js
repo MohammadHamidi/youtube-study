@@ -3,8 +3,17 @@
 const $ = (id) => document.getElementById(id);
 const { esc, ts, span: spanText } = window.YSMap;
 const HOST = "com.youtube_study.claude";
-const PY = /\bWin/.test(navigator.platform || "") ? "python" : "python3";
-const SETUP_CMD = `${PY} bridge/install.py ${chrome.runtime.id}`;
+const SETUP_CMD = `cargo run --release --manifest-path host/Cargo.toml -- install ${chrome.runtime.id}`;
+// What each account is and where to get a key. Provider ids and models come from the helper.
+const ACCOUNT_HELP = {
+  claude_code: { blurb: "Uses Claude Code on this computer with your own sign-in, including a Claude Pro or Max plan. No key needed." },
+  anthropic: { blurb: "A Claude API key. A Claude Pro or Max plan doesn't include API keys; use Claude Code for that.", url: "https://console.anthropic.com/settings/keys", sample: "sk-ant-…" },
+  openai: { blurb: "An OpenAI API key. A ChatGPT Plus or Pro plan doesn't include API access.", url: "https://platform.openai.com/api-keys", sample: "sk-…" },
+  google: { blurb: "A Gemini API key from Google AI Studio.", url: "https://aistudio.google.com/apikey", sample: "AIza…" },
+  together_ai: { blurb: "A Together AI key, for open models such as Qwen.", url: "https://api.together.ai/settings/api-keys", sample: "tgp_…" }
+};
+const ERROR_KINDS = ["timeout", "auth", "quota", "model", "no_account", "network"];
+const errKind = (code) => ERROR_KINDS.includes(code) ? code : "failed";
 const WINDOW_SECONDS = 90;
 const Q_LIMIT = 1600;
 const QUOTE_LIMIT = 4000;
@@ -34,6 +43,8 @@ const ICON = {
   pause: '<svg class="i" viewBox="0 0 24 24"><path d="M9 6v12M15 6v12"></path></svg>',
   book: '<svg class="i" viewBox="0 0 24 24"><path d="M5 5.5A1.5 1.5 0 0 1 6.5 4H19v14H6.5A1.5 1.5 0 0 0 5 19.5zM5 19.5A1.5 1.5 0 0 0 6.5 21H19v-3"></path></svg>',
   ring: '<span class="ring"></span>',
+  key: '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="15" r="4"></circle><path d="M10.8 12.2L19 4M16 7l2.5 2.5M14 9l2 2"></path></svg>',
+  lock: '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2"></rect><path d="M8 11V8a4 4 0 0 1 8 0v3"></path></svg>',
   logo: '<svg width="24" height="24" viewBox="0 0 28 28" aria-hidden="true" style="flex:none;margin-top:1px"><rect width="28" height="28" rx="8" style="fill:var(--accent)"></rect><path d="M9.5 6h9A2.5 2.5 0 0 1 21 8.5v6a2.5 2.5 0 0 1-2.5 2.5H13l-3.6 3.2a.6.6 0 0 1-1-.45V17h1.1A2.5 2.5 0 0 1 7 14.5v-6A2.5 2.5 0 0 1 9.5 6z" style="fill:var(--on-accent)"></path><path d="M12.4 9.6v4.4l3.8-2.2z" style="fill:var(--accent)"></path></svg>'
 };
 
@@ -43,7 +54,7 @@ const S = {
   helper: "unknown",    // ok | missing | unknown
   claude: null,
   onboarding: false,
-  view: "ask",          // ask | map | history
+  view: "ask",          // ask | map | history | accounts
   format: "diagram",
   thread: null,
   cancelled: null,      // question text after Cancel
@@ -58,7 +69,10 @@ const S = {
   following: true,
   fit: false,
   readOpen: false,
-  overlay: null
+  overlay: null,
+  providers: [],        // from the helper's ping: { id, name, connected, hint, models }
+  choice: { provider: "claude_code", model: "default" },
+  acct: {}              // per-provider form state on the Accounts view; never persisted
 };
 const threads = new Map();      // videoId -> current thread
 const qHistory = new Map();     // videoId -> answered threads, newest first
@@ -181,7 +195,7 @@ async function onTargetChange(tab) {
   S.cancelled = null;
   lastCaps = "";
   lastFollowId = null;
-  if (S.view === "history") S.view = "ask";
+  if (S.view === "history") S.view = "ask"; // history is per video; Accounts stays open
   S.thread = tab ? threads.get(tab.videoId) || null : null;
   S.changed = tab && previous && previous.videoId !== tab.videoId && leftThread && !S.thread
     ? { thread: leftThread } : null;
@@ -255,6 +269,7 @@ async function ask(text, options = {}) {
     videoId: tab.videoId, title: data.title, question, seconds: data.seconds,
     part: part ? { id: part.id, title: part.title, start: part.start, end: part.end } : null,
     format: S.format, status: "asking", started: Date.now(), reply: null, error: null,
+    via: { ...S.choice, name: modelName() },
     showMore: false, showDetails: false
   };
   S.thread = thread;
@@ -266,11 +281,12 @@ async function ask(text, options = {}) {
   updateCount();
   renderAll();
   $("main").scrollTop = 0;
-  announce("Asking Claude Code");
+  announce(`Asking ${modelName()}`);
   const message = {
     type: "explain", question, context: data,
     manual: part ? "" : S.manual.trim().slice(0, QUOTE_LIMIT),
-    format: S.format === "diagram" ? "diagram" : "text"
+    format: S.format === "diagram" ? "diagram" : "text",
+    provider: S.choice.provider, model: S.choice.model
   };
   if (part) message.part = partPayload(part);
   if (prev) message.previous = { question: prev.question, answer: prev.reply.answer };
@@ -289,8 +305,9 @@ async function ask(text, options = {}) {
   S.helper = "ok";
   if (!reply?.ok) {
     thread.status = "error";
-    thread.error = { kind: reply?.code === "timeout" ? "timeout" : "failed", detail: reply?.error || "Claude Code returned no answer." };
-    finishThread(thread, thread.error.kind === "timeout" ? "That took too long" : "Claude Code didn't answer");
+    thread.error = { kind: errKind(reply?.code), detail: reply?.error || "No answer came back." };
+    noteAccountFailure(thread.via.provider, thread.error.kind);
+    finishThread(thread, errorTitle(thread));
     return;
   }
   thread.status = "answer";
@@ -325,6 +342,8 @@ async function ping() {
     const reply = await chrome.runtime.sendNativeMessage(HOST, { type: "ping" });
     S.helper = reply?.ok ? "ok" : "missing";
     S.claude = Boolean(reply?.claude);
+    S.providers = reply?.providers || [];
+    reconcileChoice();
   } catch {
     S.helper = "missing";
     S.claude = null;
@@ -367,12 +386,14 @@ async function ensureMap(force = false) {
   entry.title = full.title;
   entry.duration = full.duration || full.cues.at(-1).seconds;
   entry.started = Date.now();
+  entry.via = { ...S.choice, name: modelName() };
   renderAll();
   announce("Mapping this video");
   let reply;
   try {
     reply = await chrome.runtime.sendNativeMessage(HOST, {
-      type: "map", video: { videoId: tab.videoId, title: full.title, duration: full.duration }, cues: full.cues
+      type: "map", video: { videoId: tab.videoId, title: full.title, duration: full.duration }, cues: full.cues,
+      provider: S.choice.provider, model: S.choice.model
     });
   } catch (error) {
     if (entry.cancelled) return;
@@ -385,7 +406,8 @@ async function ensureMap(force = false) {
   if (entry.cancelled) return;
   if (!reply?.ok) {
     entry.status = "error";
-    entry.error = { kind: reply?.code === "timeout" ? "timeout" : "failed", detail: reply?.error || "No map came back." };
+    entry.error = { kind: errKind(reply?.code), detail: reply?.error || "No map came back." };
+    noteAccountFailure(entry.via.provider, entry.error.kind);
   } else {
     entry.status = "ready";
     entry.map = reply.map;
@@ -494,8 +516,12 @@ function renderLive() {
 
   // Moment cards
   const compact = Boolean(S.thread) || S.view === "map";
-  $("moment-full").hidden = !S.tab || S.onboarding || compact || S.view === "history";
-  $("moment-compact").hidden = !S.tab || S.onboarding || !compact || S.view === "history";
+  const sideView = S.view === "history" || S.view === "accounts";
+  $("moment-full").hidden = !S.tab || S.onboarding || compact || sideView;
+  $("moment-compact").hidden = !S.tab || S.onboarding || !compact || sideView;
+  $("composer").hidden = sideView; // the design hides the composer on side views
+  renderModelSelect();
+  $("fine-model").textContent = modelName();
   $("video-title").textContent = title;
   $("time").textContent = time;
   $("time").classList.toggle("dim", data?.state === "ad");
@@ -565,6 +591,7 @@ function renderLive() {
   $("tab-map").setAttribute("aria-pressed", String(S.view === "map"));
   $("history-btn").disabled = !S.tab;
   $("history-btn").setAttribute("aria-pressed", String(S.view === "history"));
+  $("accounts-btn").setAttribute("aria-pressed", String(S.view === "accounts"));
 
   // Timers inside cards
   const waitTime = $("wait-time");
@@ -595,7 +622,7 @@ function greetingHtml(text) {
 
 function onboardingHtml() {
   const helperOk = S.helper === "ok";
-  const claudeState = !helperOk ? "idle" : S.claude ? "ok" : "warn";
+  const claudeState = !helperOk ? "idle" : S.claude || hasKeyAccount() ? "ok" : "warn";
   return `<section style="flex:none;padding-top:6px">
       <div class="eyebrow">FIRST RUN</div>
       <h1 style="margin:4px 0 6px;font-size:24px;line-height:1.2;letter-spacing:-.025em;font-weight:600">Let's get you set up</h1>
@@ -608,7 +635,8 @@ function onboardingHtml() {
           ${helperOk ? "" : `<div class="st-x"><span style="font-size:13px;color:var(--text2)">Open a terminal in the YouTube Study folder, paste this and press Return.</span>${cmdHtml()}</div>`}
         </div></div>
       <div class="st"><span class="ic ${claudeState}">${claudeState === "ok" ? ICON.check : claudeState === "warn" ? ICON.warn : '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7.5"></circle></svg>'}</span>
-        <div class="st-b"><b>Claude Code</b><small>${claudeState === "ok" ? "Found" : claudeState === "warn" ? "Not found. Install Claude Code, sign in, then run the command again." : "Waiting for step 2"}</small></div></div>
+        <div class="st-b"><b>Claude Code or an API account</b><small>${claudeState === "ok" ? "Ready" : claudeState === "warn" ? "Claude Code wasn't found. Install it and run the command again, or use your own OpenAI, Gemini or Claude API key." : "Waiting for step 2"}</small>
+          ${claudeState === "warn" ? '<div class="st-x"><button type="button" class="btn" style="align-self:flex-start" data-act="accounts">Connect an account</button></div>' : ""}</div></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap"><button type="button" class="btn pri" data-act="check">${ICON.retry}Check again</button><button type="button" class="btn ghost" data-act="skip-setup">Skip for now</button></div>
     </section>`;
 }
@@ -635,7 +663,7 @@ function notVideoHtml() {
         <a class="btn pri" href="https://www.youtube.com" target="_blank" rel="noopener">Open YouTube</a>
         <button type="button" class="btn ghost" data-act="how" aria-expanded="${S.showHow}">How it works</button>
       </div>
-      ${S.showHow ? `<div class="hint how">${ICON.info}<span>When you ask, YouTube Study reads the captions from the last 90 seconds of the video you're watching and sends them with your question to your own Claude Code. The answer appears here with a small diagram. The Map tab splits a whole video into parts you can jump between.</span></div>` : ""}
+      ${S.showHow ? `<div class="hint how">${ICON.info}<span>When you ask, YouTube Study reads the captions from the last 90 seconds of the video you're watching and sends them with your question to your own Claude Code, or to the OpenAI, Gemini or Claude API account you connect. The answer appears here with a small diagram. The Map tab splits a whole video into parts you can jump between.</span></div>` : ""}
     </section>`;
 }
 
@@ -685,7 +713,7 @@ function askingHtml(t) {
       <div class="wait-h">${ICON.ring}<span>Thinking about what was said at <span class="mono">${ts(t.part ? t.part.start : t.seconds)}</span>…</span></div>
       <ol class="steps">
         <li class="done"><span class="sd">${ICON.check}</span>${first}</li>
-        <li class="now"><span class="sd"></span>Asking Claude Code…</li>
+        <li class="now"><span class="sd"></span>Asking ${esc(t.via?.name || "Claude Code")}…</li>
         <li><span class="sd"></span>Writing your answer</li>
       </ol>
       <div class="skel" aria-hidden="true"><i style="width:92%"></i><i style="width:78%"></i><i style="width:56%"></i></div>
@@ -777,7 +805,7 @@ function answerHtml(t) {
     : ["Show another example", "Explain it simpler", "Why does it matter?"].map((q) => `<button type="button" class="sg" data-act="suggest">${q}</button>`).join("");
   return `<article id="result" class="card ans">
       <div class="ans-h">
-        <span class="lab">Explanation</span>
+        <span><span class="lab">Explanation</span>${t.via ? ` <span class="via">· ${esc(t.via.name)}</span>` : ""}</span>
         <a id="anchor" class="jump" href="${esc(videoUrl(t.videoId, jumpAt))}" target="_blank" rel="noopener" data-act="jump" data-t="${jumpAt}">${ICON.jump}${jumpLabel} <span class="mono">${ts(jumpAt)}</span></a>
       </div>
       ${scope}
@@ -803,9 +831,9 @@ function errorHtml(t, retryAct = "retry") {
   if (e.kind === "helper") {
     return `<section class="card err" role="alert">
         <div class="err-h"><span class="ic err">${ICON.warn}</span>
-          <div><b>YouTube Study's helper isn't set up on this computer yet.</b><p>Claude Code runs through a small helper here. One command installs it.</p></div></div>
+          <div><b>YouTube Study's helper isn't set up on this computer yet.</b><p>Every answer runs through a small helper on this computer. One command builds and installs it.</p></div></div>
         <ol class="ol">
-          <li><div><span>Open a terminal in the YouTube Study folder.</span></div></li>
+          <li><div><span>Open a terminal in the YouTube Study folder. It needs Rust, from <a class="link" href="https://rustup.rs" target="_blank" rel="noopener">rustup.rs</a>.</span></div></li>
           <li><div><span>Paste this and press Return.</span>${cmdHtml()}</div></li>
           <li><div><span>Come back here and try again.</span></div></li>
         </ol>
@@ -824,12 +852,37 @@ function errorHtml(t, retryAct = "retry") {
         </div>
       </section>`;
   }
+  const [title, help] = errorCopy(t, retryAct === "retry");
+  const fixAccount = ["auth", "no_account"].includes(e.kind);
+  const primary = fixAccount
+    ? '<button type="button" class="btn pri" data-act="accounts">Open Accounts</button>'
+    : e.kind === "model" ? "" : `<button type="button" class="btn pri" data-act="${retryAct}">${ICON.retry}Try again</button>`;
   return `<section class="card err" role="alert">
-      <div class="err-h"><span class="ic err">${ICON.warn}</span><div><b>${retryAct === "retry" ? "Claude Code didn't answer." : "I couldn't draw the map."}</b><p>Make sure you're signed in to Claude Code, then try again.</p></div></div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-        <button type="button" class="btn pri" data-act="${retryAct}">${ICON.retry}Try again</button>${detailsHtml(t, detAct)}
-      </div>${details}
+      <div class="err-h"><span class="ic ${e.kind === "quota" || e.kind === "network" ? "warn" : "err"}">${ICON.warn}</span><div><b>${esc(title)}</b><p>${esc(help)}</p></div></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">${primary}${detailsHtml(t, detAct)}</div>${details}
     </section>`;
+}
+
+// Title and next step for a failed ask or map, named after the account that failed.
+function errorCopy(t, isAsk) {
+  const who = providerName(t.via?.provider || "claude_code");
+  const model = t.via?.name || who;
+  switch (t.error.kind) {
+    case "auth": return [`${who} didn't accept your key.`, "It may have been removed or mistyped. Add it again in Accounts, or pick another model below."];
+    case "no_account": return [`${who} isn't connected.`, "Connect it in Accounts, or pick another model below."];
+    case "quota": return [`${who} says you're over your limit.`, "Your account may be out of credit, or sending too fast. Wait a minute and try again, or pick another model below."];
+    case "model": return [`${who} can't use ${model}.`, "Your key may not have access to this model. Pick another model below."];
+    case "network": return [`Couldn't reach ${who}.`, "Check your internet connection, then try again."];
+    default:
+      return [isAsk ? `${who} didn't answer.` : "I couldn't draw the map.",
+        (t.via?.provider || "claude_code") === "claude_code" ? "Make sure you're signed in to Claude Code, then try again." : "Something went wrong on their side. Try again, or pick another model below."];
+  }
+}
+
+function errorTitle(t) {
+  if (t.error.kind === "helper") return "YouTube Study's helper isn't set up yet";
+  if (t.error.kind === "timeout") return "That took too long";
+  return errorCopy(t, true)[0];
 }
 
 function askViewHtml() {
@@ -911,7 +964,7 @@ function mapViewHtml() {
         <p class="soft">Some videos have no transcript. Asking questions still works without it.</p>
       </section>`;
   }
-  if (entry.status === "error") return errorHtml({ error: entry.error, showDetails: entry.showDetails }, "retry-map");
+  if (entry.status === "error") return errorHtml({ error: entry.error, showDetails: entry.showDetails, via: entry.via }, "retry-map");
   const parts = entry.map.parts;
   const now = S.data?.seconds;
   const top = parts.filter((p) => !p.parent);
@@ -1035,6 +1088,201 @@ function renderAll() {
   lastFollowId = null;
   renderLive();
   renderHistory();
+  renderAccounts();
+}
+
+/* ---------------- accounts and model choice ---------------- */
+
+const providerOf = (id) => S.providers.find((p) => p.id === id);
+const providerName = (id) => providerOf(id)?.name || (id === "claude_code" ? "Claude Code" : "The model");
+const hasKeyAccount = () => S.providers.some((p) => p.id !== "claude_code" && p.connected);
+
+function modelName(choice = S.choice) {
+  const p = providerOf(choice.provider);
+  return p?.models.find((m) => m.id === choice.model)?.name || providerName(choice.provider);
+}
+
+// After the account list changes, keep the chosen model only if it is still usable.
+function reconcileChoice() {
+  if (!S.providers.length) return; // helper unreachable: keep the saved choice until we know
+  const current = providerOf(S.choice.provider);
+  if (current?.connected && current.models.some((m) => m.id === S.choice.model)) return;
+  const before = S.choice;
+  const next = S.providers.find((p) => p.connected);
+  S.choice = next ? { provider: next.id, model: next.models[0].id } : { provider: "claude_code", model: "default" };
+  storeSet("model", S.choice);
+  if (next && before.provider !== next.id) toast(`${providerName(before.provider)} isn't connected, so answers now come from ${modelName()}.`);
+}
+
+// A refused key or a vanished account must show up in Accounts and the picker, not only in
+// the error card: open the key form with the reason, and refresh the account list.
+function noteAccountFailure(provider, kind) {
+  if (kind === "auth" && provider !== "claude_code") {
+    S.acct[provider] = { editing: true, error: `${providerName(provider)} refused this key the last time it was used. Paste a new one.` };
+  }
+  if (kind === "auth" || kind === "no_account") void ping().then(renderAll);
+}
+
+function chooseModel(choice, quiet = false) {
+  S.choice = choice;
+  storeSet("model", choice);
+  if (!quiet) announce(`Answers now come from ${modelName()}`);
+  renderAll();
+}
+
+let lastModelHtml = "";
+function renderModelSelect() {
+  const connected = S.providers.filter((p) => p.connected);
+  const value = `${S.choice.provider}|${S.choice.model}`;
+  let html = connected.map((p) => `<optgroup label="${esc(p.name)}">${p.models.map((m) =>
+    `<option value="${esc(`${p.id}|${m.id}`)}">${esc(m.name)}</option>`).join("")}</optgroup>`).join("");
+  if (!connected.length) html = `<option value="${esc(value)}">${esc(modelName())}</option>`;
+  html += '<option value="__accounts">Connect another account…</option>';
+  const select = $("model");
+  if (html !== lastModelHtml) {
+    select.innerHTML = html;
+    lastModelHtml = html;
+  }
+  select.value = value;
+}
+
+function accountCard(p) {
+  const help = ACCOUNT_HELP[p.id] || {};
+  const st = S.acct[p.id] || {};
+  const name = esc(p.name);
+  const status = p.id === "claude_code"
+    ? (p.connected ? "Found on this computer" : "Not found on this computer")
+    : (p.connected ? `Connected · key ${esc(p.hint || "")}` : "Not connected");
+  const inUse = S.choice.provider === p.id && p.connected;
+  let body = "";
+  if (p.id === "claude_code") {
+    body = p.connected ? "" : `<p class="soft">Install Claude Code and sign in, then run the setup command again.</p>${cmdHtml()}`;
+  } else if (p.connected && !st.editing) {
+    body = st.confirm
+      ? `<div class="key-row"><span class="soft" style="flex:1">Remove this key? You'll need to paste it again to use ${name}.</span>
+           <button type="button" class="btn" data-act="acct-remove-yes" data-id="${p.id}">Remove key</button>
+           <button type="button" class="btn ghost" data-act="acct-cancel" data-id="${p.id}">Keep it</button></div>`
+      : `<div class="key-row">
+           ${inUse ? "" : `<button type="button" class="btn" data-act="acct-use" data-id="${p.id}">Use ${name}</button>`}
+           <button type="button" class="btn ghost" data-act="acct-edit" data-id="${p.id}">Replace key</button>
+           <button type="button" class="btn ghost" data-act="acct-remove" data-id="${p.id}">Remove</button></div>`;
+  } else {
+    body = `<label class="sr" for="key-${p.id}">${name} API key</label>
+      <input class="key-in" id="key-${p.id}" data-acct="${p.id}" type="password" autocomplete="off" spellcheck="false"
+        placeholder="${esc(help.sample || "Paste your API key")}" ${st.busy ? "disabled" : ""}>
+      <div class="key-row">
+        <button type="button" class="btn pri" data-act="acct-save" data-id="${p.id}" ${st.busy ? "disabled" : ""}>${st.busy ? `${ICON.ring} Checking…` : "Save and check"}</button>
+        ${p.connected ? `<button type="button" class="btn ghost" data-act="acct-cancel" data-id="${p.id}" ${st.busy ? "disabled" : ""}>Cancel</button>` : ""}
+        ${help.url ? `<a class="link" href="${help.url}" target="_blank" rel="noopener">Get a key</a>` : ""}
+      </div>`;
+  }
+  return `<section class="card acct" aria-label="${name}">
+      <div class="acct-h"><span class="ic ${p.connected ? "ok" : "idle"}">${p.connected ? ICON.check : ICON.key}</span>
+        <div class="st-b"><b>${name}</b><small>${status}</small></div>${inUse ? '<span class="badge accent">In use</span>' : ""}</div>
+      <p class="soft">${esc(help.blurb || "")}</p>
+      ${body}
+      ${st.error ? `<p class="reason" role="alert">${ICON.warn}<span>${esc(st.error)}</span></p>` : ""}
+    </section>`;
+}
+
+let lastAcctHtml = "";
+function renderAccounts() {
+  const view = $("view-accounts");
+  view.hidden = S.view !== "accounts";
+  if (view.hidden) return;
+  let html = `<div style="flex:none;display:flex;align-items:center;gap:6px">
+      <button type="button" class="ib" data-act="back" aria-label="Back">${ICON.back}</button>
+      <div style="flex:1;min-width:0"><div style="font-size:15px;font-weight:600">Accounts</div><div class="soft">Pick which one answers in the box under your question.</div></div>
+    </div>
+    <div class="hint">${ICON.lock}<span>Keys are saved only on this computer, in the helper's folder, never in Chrome. Your questions go straight from this computer to the account you pick.</span></div>`;
+  if (S.helper === "missing") {
+    html += errorHtml({ error: { kind: "helper", detail: "The helper didn't answer." }, showDetails: false }, "check-accounts");
+  } else if (!S.providers.length) {
+    html += `<section class="card wait"><div class="wait-h">${ICON.ring}<span>Looking for your accounts…</span></div></section>`;
+  } else {
+    html += S.providers.map(accountCard).join("");
+  }
+  if (html === lastAcctHtml) return;
+  lastAcctHtml = html;
+  view.innerHTML = html;
+  view.querySelectorAll("input[data-acct]").forEach((input) => { input.value = S.acct[input.dataset.acct]?.value || ""; });
+}
+
+function keyError(reply, name) {
+  switch (reply?.code) {
+    case "auth": return `${name} didn't accept this key. Check that you copied all of it.`;
+    case "key_format": return reply.error;
+    case "network": return `Couldn't reach ${name} to check the key. Check your internet connection and try again.`;
+    case "timeout": return `${name} took too long to answer. Try again.`;
+    case "quota": return `${name} says this account is over its limit or out of credit, so the key wasn't saved.`;
+    case "helper": return "The helper isn't set up yet. Run the setup command, then try again.";
+    default: return reply?.error || "Couldn't check the key. Try again.";
+  }
+}
+
+async function openAccounts() {
+  S.view = "accounts";
+  renderAll();
+  await ping();
+  renderAll();
+}
+
+async function saveKey(id) {
+  const st = (S.acct[id] ||= {});
+  const name = providerName(id);
+  const key = (st.value || "").trim();
+  if (!key) {
+    st.error = "Paste your key first.";
+    renderAll();
+    $(`key-${id}`)?.focus();
+    return;
+  }
+  st.busy = true;
+  st.error = "";
+  const token = (st.token = Symbol("save"));
+  renderAll();
+  let reply;
+  try {
+    reply = await chrome.runtime.sendNativeMessage(HOST, { type: "account_set", provider: id, key });
+  } catch {
+    S.helper = "missing";
+    reply = { ok: false, code: "helper" };
+  }
+  if (st.token !== token) return; // a newer save or a cancel replaced this one
+  st.busy = false;
+  if (reply?.ok) {
+    S.providers = reply.providers;
+    S.helper = "ok";
+    S.acct[id] = {};
+    if (S.onboarding) S.onboarding = false;
+    // Someone who just connected an account almost always wants to use it.
+    chooseModel({ provider: id, model: providerOf(id).models[0].id }, true);
+    toast(`${name} connected. Answers now come from ${modelName()}.`);
+    announce(`${name} connected`);
+    return;
+  }
+  st.error = keyError(reply, name);
+  renderAll();
+}
+
+async function removeKey(id) {
+  const name = providerName(id);
+  let reply;
+  try {
+    reply = await chrome.runtime.sendNativeMessage(HOST, { type: "account_remove", provider: id });
+  } catch {
+    reply = null;
+  }
+  if (!reply?.ok) {
+    (S.acct[id] ||= {}).error = `Couldn't remove the ${name} key. Try again.`;
+    renderAll();
+    return;
+  }
+  S.providers = reply.providers;
+  S.acct[id] = {};
+  reconcileChoice();
+  announce(`${name} key removed`);
+  renderAll();
 }
 
 /* ---------------- overlay (expanded diagram) ---------------- */
@@ -1098,7 +1346,7 @@ async function onAction(btn, event) {
     case "how": S.showHow = !S.showHow; return renderAll();
     case "check": {
       await ping();
-      if (S.helper === "ok" && S.claude) S.onboarding = false;
+      if (S.helper === "ok" && (S.claude || hasKeyAccount())) S.onboarding = false;
       return renderAll();
     }
     case "skip-setup":
@@ -1205,6 +1453,18 @@ async function onAction(btn, event) {
     }
     case "understood": return toggleUnderstood(S.selected);
     case "back": S.view = "ask"; return renderAll();
+    case "accounts": return openAccounts();
+    case "check-accounts-helper": return openAccounts();
+    case "acct-save": return saveKey(btn.dataset.id);
+    case "acct-edit": S.acct[btn.dataset.id] = { editing: true }; renderAll(); $(`key-${btn.dataset.id}`)?.focus(); return;
+    case "acct-cancel": S.acct[btn.dataset.id] = {}; return renderAll();
+    case "acct-remove": S.acct[btn.dataset.id] = { confirm: true }; return renderAll();
+    case "acct-remove-yes": return removeKey(btn.dataset.id);
+    case "acct-use": {
+      const p = providerOf(btn.dataset.id);
+      if (p) chooseModel({ provider: p.id, model: p.models[0].id });
+      return;
+    }
     case "open-history": {
       const item = (qHistory.get(S.tab?.videoId) || [])[Number(btn.dataset.i)];
       if (item) {
@@ -1229,6 +1489,10 @@ document.body.addEventListener("click", (event) => {
 });
 
 document.body.addEventListener("input", (event) => {
+  if (event.target.dataset?.acct) {
+    (S.acct[event.target.dataset.acct] ||= {}).value = event.target.value;
+    return;
+  }
   if (event.target.id === "manual-text") {
     S.manual = event.target.value;
     const count = $("manual-count");
@@ -1255,6 +1519,11 @@ document.body.addEventListener("touchmove", (event) => {
 }, { passive: true });
 
 document.body.addEventListener("keydown", (event) => {
+  if (event.target.dataset?.acct && event.key === "Enter") {
+    event.preventDefault();
+    void saveKey(event.target.dataset.acct);
+    return;
+  }
   const node = event.target.closest?.(".nd[data-id]");
   if (node) {
     const all = [...document.querySelectorAll("#map-canvas .nd[data-id]")];
@@ -1317,6 +1586,19 @@ $("tab-map").addEventListener("click", () => {
   renderAll();
   void ensureMap();
 });
+$("accounts-btn").addEventListener("click", () => {
+  if (S.view === "accounts") { S.view = "ask"; renderAll(); } else void openAccounts();
+});
+$("model").addEventListener("change", (event) => {
+  const value = event.target.value;
+  if (value === "__accounts") {
+    event.target.value = `${S.choice.provider}|${S.choice.model}`;
+    void openAccounts();
+    return;
+  }
+  const [provider, model] = value.split("|");
+  chooseModel({ provider, model });
+});
 $("history-btn").addEventListener("click", () => {
   S.view = S.view === "history" ? "ask" : "history";
   renderAll();
@@ -1337,13 +1619,15 @@ chrome.runtime.onMessage.addListener((message) => {
 (async () => {
   const saved = await chrome.storage.session.get("mapTabs").catch(() => ({}));
   for (const [mapTab, ytTab] of saved.mapTabs || []) mapTabs.set(mapTab, ytTab);
+  const savedModel = await storeGet("model");
+  if (savedModel?.provider && savedModel?.model) S.choice = savedModel;
   const format = await storeGet("format");
   if (format === "text") setFormat("text");
   renderAll();
   await refresh();
   await ping();
   const skipped = await storeGet("setupSkipped");
-  if (!skipped && (S.helper !== "ok" || S.claude === false)) S.onboarding = true;
+  if (!skipped && (S.helper !== "ok" || (!S.claude && !hasKeyAccount()))) S.onboarding = true;
   renderAll();
   setInterval(refresh, 800);
 })();
